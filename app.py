@@ -1,68 +1,74 @@
 import html
+import os
 
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="YouTube Summarizer", page_icon="🎬")
 
-
-def call_api(method, base_url, path, api_key, **kwargs):
+def summarize(base_url, api_key, url="", text=""):
     """Call the Kaggle server. Returns (data, error_message)."""
-    headers = {"Authorization": f"Bearer {api_key}", "ngrok-skip-browser-warning": "true"}
+    if not (base_url and api_key):
+        return None, "Add the ngrok URL and API key first."
     try:
-        res = requests.request(method, base_url.strip().rstrip("/") + path, headers=headers, **kwargs)
+        res = requests.post(
+            base_url.strip().rstrip("/") + "/summarize",
+            headers={"Authorization": f"Bearer {api_key}", "ngrok-skip-browser-warning": "true"},
+            json={"url": url, "text": text},
+            timeout=900,
+        )
         if res.status_code == 401:
-            return None, "Wrong API key. Use the same API_KEY as the Kaggle notebook."
+            return None, "Wrong API key."
         if res.status_code == 400:
             return None, res.json()["detail"]
         res.raise_for_status()
         return res.json(), None
     except requests.Timeout:
-        return None, "The server took too long to answer. Try a shorter video."
+        return None, "The server took too long. Try a shorter video."
     except (requests.RequestException, ValueError):
-        return None, "Cannot reach the server. Check that the notebook is running and the URL is current."
+        return None, "Cannot reach the server. Check the notebook and the ngrok URL."
 
+
+def show_summary(result):
+    direction = "rtl" if result.get("lang") == "ar" else "ltr"
+    st.markdown(f'<div dir="{direction}">{html.escape(result["summary"])}</div>', unsafe_allow_html=True)
+
+
+st.set_page_config(page_title="Video Chat", page_icon="💬")
+st.session_state.setdefault("history", [])
 
 with st.sidebar:
-    st.header("Connection")
-    base_url = st.text_input("ngrok URL", placeholder="https://xxxx.ngrok-free.app")
-    api_key = st.text_input("API key", type="password")
+    st.title("💬 Video Chat")
+    base_url = os.environ.get("RAG_URL") or st.text_input("ngrok URL")
+    api_key = os.environ.get("API_KEY") or st.text_input("API key", type="password")
+    if st.button("New chat", use_container_width=True):
+        st.session_state.history = []
+        st.rerun()
 
-st.title("🎬 YouTube Video Summarizer")
-st.write("Get a short summary of an Arabic or English video from its link or its transcript.")
+with st.chat_message("assistant"):
+    st.write("Send me a YouTube link, or paste the transcript itself, and I will summarize it.")
 
-source = st.radio("Source", ["Video link", "Paste transcript"], horizontal=True)
-url, text = "", ""
-if source == "Video link":
-    url = st.text_input("YouTube link", placeholder="https://youtu.be/...")
-else:
-    text = st.text_area("Transcript (Arabic or English)", height=220)
+for i, (request, result) in enumerate(st.session_state.history):
+    with st.chat_message("user"):
+        st.text(request[:200])
+    with st.chat_message("assistant"):
+        show_summary(result)
+        st.download_button("Download", result["summary"], "summary.txt", key=f"d{i}")
 
-if st.button("Summarize", type="primary", use_container_width=True):
-    st.session_state.pop("result", None)
-    if not (url.strip() or text.strip()):
-        st.warning("Add a video link or a transcript first.")
-    elif not (base_url and api_key):
-        st.warning("Add the ngrok URL and API key in the sidebar.")
-    else:
-        with st.spinner("Summarizing..."):
-            data, error = call_api(
-                "POST", base_url, "/summarize", api_key,
-                json={"url": url.strip(), "text": text}, timeout=900,
+message = st.chat_input("YouTube link or transcript")
+if message:
+    with st.chat_message("user"):
+        st.text(message[:200])
+    is_link = message.strip().startswith("http")
+    with st.chat_message("assistant"):
+        with st.spinner("Watching the video for you..."):
+            result, error = summarize(
+                base_url, api_key,
+                url=message.strip() if is_link else "",
+                text="" if is_link else message,
             )
-        if error:
-            st.error(error)
-        else:
-            st.session_state.result = data
-
-if "result" in st.session_state:
-    result = st.session_state.result
-    st.subheader("Summary")
-    if result["lang"] == "ar":
-        st.markdown(f'<div dir="rtl">{html.escape(result["summary"])}</div>', unsafe_allow_html=True)
+    if error:
+        st.error(error)
     else:
-        st.write(result["summary"])
-    st.caption(f"Summarized from {result['words']:,} words.")
-    st.download_button("Download summary", result["summary"], "summary.txt")
-    with st.expander("Full transcript"):
-        st.text_area("Transcript", result["transcript"], height=250, disabled=True, label_visibility="collapsed")
+        st.session_state.history.append((message, result))
+        st.rerun()
+
